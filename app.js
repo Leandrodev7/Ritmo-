@@ -2,6 +2,7 @@
 
 const CHAVE_HISTORICO = "ritmo.treinos.v1";
 const CHAVE_PESO = "ritmo.peso.v1";
+const CHAVE_RASCUNHO = "ritmo.treino-em-andamento.v1";
 const atividades = {
   corrida: { nome: "Corrida", cor: "verde", met: 8.3 },
   caminhada: { nome: "Caminhada", cor: "laranja", met: 3.5 },
@@ -20,12 +21,15 @@ const historicoTreinos = document.getElementById("historico-treinos");
 let treinos = carregarTreinos();
 campoPeso.value = carregarPeso();
 let inicioTreino = null;
+let inicioSessao = null;
+let duracaoAcumuladaMs = 0;
 let distanciaMetros = 0;
 let pesoDoTreino = null;
 let ultimaPosicao = null;
 let recebeuPosicao = false;
 let idObservador = null;
 let atualizador = null;
+let bloqueioTela = null;
 let offlinePreparado = false;
 
 function atualizarAvisoOffline() {
@@ -122,6 +126,52 @@ function salvarTreinos() {
     console.error("Não foi possível salvar o histórico de treinos.", erro);
     return false;
   }
+}
+
+function salvarRascunho() {
+  if (inicioTreino === null) return;
+  try {
+    localStorage.setItem(CHAVE_RASCUNHO, JSON.stringify({
+      atividade: seletorAtividade.value,
+      inicio: inicioTreino,
+      duracaoMs: duracaoAcumuladaMs + Date.now() - inicioSessao,
+      distanciaMetros,
+      peso: pesoDoTreino,
+      recebeuPosicao,
+    }));
+  } catch (erro) {
+    console.error("NÃ£o foi possÃ­vel salvar o treino em andamento.", erro);
+  }
+}
+
+function carregarRascunho() {
+  try {
+    const salvo = localStorage.getItem(CHAVE_RASCUNHO);
+    if (!salvo) return null;
+    const rascunho = JSON.parse(salvo);
+    if (
+      !rascunho || !Object.hasOwn(atividades, rascunho.atividade) ||
+      !Number.isFinite(rascunho.inicio) ||
+      (rascunho.duracaoMs !== undefined && (!Number.isFinite(rascunho.duracaoMs) || rascunho.duracaoMs < 0)) ||
+      !Number.isFinite(rascunho.distanciaMetros) || rascunho.distanciaMetros < 0 ||
+      !Number.isFinite(rascunho.peso) || rascunho.peso < 1 || rascunho.peso > 300
+    ) throw new Error("Formato invÃ¡lido");
+    return rascunho;
+  } catch (erro) {
+    console.error("NÃ£o foi possÃ­vel recuperar o treino em andamento.", erro);
+    try { localStorage.removeItem(CHAVE_RASCUNHO); } catch {}
+    return null;
+  }
+}
+
+function solicitarBloqueioTela() {
+  if (document.visibilityState !== "visible" || !navigator.wakeLock) return;
+  navigator.wakeLock.request("screen")
+    .then((bloqueio) => {
+      bloqueioTela = bloqueio;
+      bloqueio.addEventListener("release", () => { bloqueioTela = null; });
+    })
+    .catch(() => {});
 }
 
 function carregarPeso() {
@@ -335,17 +385,27 @@ function receberPosicao(posicao) {
   const atual = {
     latitude: posicao.coords.latitude,
     longitude: posicao.coords.longitude,
+    timestamp: posicao.timestamp,
   };
   recebeuPosicao = true;
 
   if (ultimaPosicao !== null) {
     const trecho = distanciaEntre(ultimaPosicao, atual);
+    const segundos = Math.max(1, (atual.timestamp - ultimaPosicao.timestamp) / 1000);
+    const velocidadeMaxima = seletorAtividade.value === "ciclismo" ? 35 :
+      seletorAtividade.value === "corrida" ? 12 : 6;
+    if (trecho > velocidadeMaxima * segundos + posicao.coords.accuracy) {
+      ultimaPosicao = atual;
+      salvarRascunho();
+      return;
+    }
     if (trecho >= 3) {
       distanciaMetros += trecho;
     }
   }
 
   ultimaPosicao = atual;
+  salvarRascunho();
   atualizarStatusEmAndamento();
 }
 
@@ -355,6 +415,7 @@ function receberErroGps(erro) {
   }
 
   if (erro.code === 1) {
+    salvarRascunho();
     limparTreinoEmAndamento();
     botaoTreino.textContent = "INICIAR TREINO";
     seletorAtividade.disabled = false;
@@ -368,7 +429,7 @@ function receberErroGps(erro) {
 
 function atualizarStatusEmAndamento() {
   mostrarStatus(
-    `Treino em andamento · ${formatarDuracao(Date.now() - inicioTreino)} · ${formatarDistancia(
+    `Treino em andamento · ${formatarDuracao(duracaoAcumuladaMs + Date.now() - inicioSessao)} · ${formatarDistancia(
       distanciaMetros / 1000,
     )}`,
   );
@@ -383,7 +444,13 @@ function limparTreinoEmAndamento() {
     clearInterval(atualizador);
     atualizador = null;
   }
+  if (bloqueioTela !== null) {
+    bloqueioTela.release();
+    bloqueioTela = null;
+  }
   inicioTreino = null;
+  inicioSessao = null;
+  duracaoAcumuladaMs = 0;
   ultimaPosicao = null;
   distanciaMetros = 0;
   recebeuPosicao = false;
@@ -414,9 +481,13 @@ function iniciarTreino() {
   }
 
   inicioTreino = Date.now();
+  inicioSessao = inicioTreino;
+  duracaoAcumuladaMs = 0;
   ultimaPosicao = null;
   distanciaMetros = 0;
   recebeuPosicao = false;
+  salvarRascunho();
+  solicitarBloqueioTela();
   seletorAtividade.disabled = true;
   campoPeso.disabled = true;
   botaoTreino.textContent = "FINALIZAR TREINO";
@@ -437,28 +508,57 @@ function iniciarTreino() {
     mostrarStatus("Não foi possível iniciar o GPS. Verifique a permissão de localização.", true);
     return;
   }
-  atualizador = setInterval(atualizarStatusEmAndamento, 1000);
+  atualizador = setInterval(() => {
+    atualizarStatusEmAndamento();
+    salvarRascunho();
+  }, 5000);
+}
+
+function retomarRascunho() {
+  const rascunho = carregarRascunho();
+  if (!rascunho) return;
+  seletorAtividade.value = rascunho.atividade;
+  campoPeso.value = String(rascunho.peso);
+  inicioTreino = rascunho.inicio;
+  duracaoAcumuladaMs = rascunho.duracaoMs || 0;
+  inicioSessao = Date.now();
+  distanciaMetros = rascunho.distanciaMetros;
+  pesoDoTreino = rascunho.peso;
+  recebeuPosicao = rascunho.recebeuPosicao;
+  ultimaPosicao = null;
+  seletorAtividade.disabled = true;
+  campoPeso.disabled = true;
+  botaoTreino.textContent = "FINALIZAR TREINO";
+  try {
+    idObservador = navigator.geolocation.watchPosition(receberPosicao, receberErroGps, {
+      enableHighAccuracy: true, maximumAge: 0, timeout: 120000,
+    });
+    solicitarBloqueioTela();
+    atualizador = setInterval(() => {
+      atualizarStatusEmAndamento();
+      salvarRascunho();
+    }, 5000);
+    mostrarStatus("Treino recuperado e gravaÃ§Ã£o retomada.");
+  } catch (erro) {
+    console.error("NÃ£o foi possÃ­vel retomar o GPS.", erro);
+    mostrarStatus("Treino recuperado. Toque em finalizar para salvÃ¡-lo; o GPS nÃ£o retomou.", true);
+  }
 }
 
 function finalizarTreino() {
-  const duracaoMs = Date.now() - inicioTreino;
+  const duracaoMs = duracaoAcumuladaMs + Date.now() - inicioSessao;
   const inicio = inicioTreino;
   const distanciaKm = distanciaMetros / 1000;
   const atividade = seletorAtividade.value;
   const pesoKg = pesoDoTreino;
   const recebeuPosicaoValida = recebeuPosicao;
   limparTreinoEmAndamento();
+  try { localStorage.removeItem(CHAVE_RASCUNHO); } catch (erro) {
+    console.error("NÃ£o foi possÃ­vel limpar o rascunho do treino.", erro);
+  }
   botaoTreino.textContent = "INICIAR TREINO";
   seletorAtividade.disabled = false;
   campoPeso.disabled = false;
-
-  if (!recebeuPosicaoValida) {
-    mostrarStatus(
-      "O aparelho não forneceu uma posição GPS válida; o treino não foi salvo. Ative a localização e tente em um celular ao ar livre.",
-      true,
-    );
-    return;
-  }
 
   const caloriasKcal = Math.round(
     atividades[atividade].met * pesoKg * (duracaoMs / 3600000),
@@ -466,11 +566,7 @@ function finalizarTreino() {
   treinos.unshift({ atividade, inicio, duracaoMs, distanciaKm, caloriasKcal });
   atualizarPainel();
   if (salvarTreinos()) {
-    mostrarStatus(
-      `Treino salvo · ${formatarDistancia(distanciaKm)} · ${formatarDuracao(
-        duracaoMs,
-      )} · ${formatarVelocidadeMedia(distanciaKm, duracaoMs)} · ~${caloriasKcal} kcal`,
-    );
+    mostrarStatus("Treino salvo.");
   } else {
     mostrarStatus("Treino registrado nesta tela, mas não foi possível salvá-lo no aparelho.", true);
   }
@@ -486,5 +582,9 @@ botaoTreino.addEventListener("click", () => {
 
 window.addEventListener("online", atualizarAvisoOffline);
 window.addEventListener("offline", atualizarAvisoOffline);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && inicioTreino !== null) solicitarBloqueioTela();
+});
 prepararUsoOffline();
 atualizarPainel();
+retomarRascunho();
