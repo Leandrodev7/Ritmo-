@@ -517,6 +517,16 @@ function iniciarTreino() {
 function retomarRascunho() {
   const rascunho = carregarRascunho();
   if (!rascunho) return;
+
+  if (treinos.some((treino) => treino.inicio === rascunho.inicio)) {
+    try {
+      localStorage.removeItem(CHAVE_RASCUNHO);
+    } catch (erro) {
+      console.error("Não foi possível limpar um rascunho já salvo no histórico.", erro);
+    }
+    return;
+  }
+
   seletorAtividade.value = rascunho.atividade;
   campoPeso.value = String(rascunho.peso);
   inicioTreino = rascunho.inicio;
@@ -551,11 +561,8 @@ function finalizarTreino() {
   const distanciaKm = distanciaMetros / 1000;
   const atividade = seletorAtividade.value;
   const pesoKg = pesoDoTreino;
-  const recebeuPosicaoValida = recebeuPosicao;
   limparTreinoEmAndamento();
-  try { localStorage.removeItem(CHAVE_RASCUNHO); } catch (erro) {
-    console.error("NÃ£o foi possÃ­vel limpar o rascunho do treino.", erro);
-  }
+
   botaoTreino.textContent = "INICIAR TREINO";
   seletorAtividade.disabled = false;
   campoPeso.disabled = false;
@@ -565,13 +572,20 @@ function finalizarTreino() {
   );
   treinos.unshift({ atividade, inicio, duracaoMs, distanciaKm, caloriasKcal });
   atualizarPainel();
+
   if (salvarTreinos()) {
+    try {
+      localStorage.removeItem(CHAVE_RASCUNHO);
+    } catch (erro) {
+      console.error("O treino foi salvo, mas o rascunho antigo não pôde ser removido.", erro);
+    }
     mostrarStatus("Treino salvo.");
   } else {
-    mostrarStatus("Treino registrado nesta tela, mas não foi possível salvá-lo no aparelho.", true);
+    treinos.shift();
+    atualizarPainel();
+    mostrarStatus("Não foi possível salvar. O rascunho foi preservado para recuperação; recarregue a página para tentar novamente.", true);
   }
 }
-
 botaoTreino.addEventListener("click", () => {
   if (inicioTreino !== null) {
     finalizarTreino();
